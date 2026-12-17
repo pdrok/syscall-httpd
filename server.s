@@ -63,22 +63,46 @@ _start:
     jmp    .Lscan
 
 .Lrespond:
-    leaq   .Lresponse(%rip), %rsi
-    movl   $(.Lresponse_end - .Lresponse), %edx
+    movl %edi, %r15d		# Save the client socket fd
 
-.Lwrite:
-    # write(client_fd, response_bytes, bytes_left)
-    movl   $1, %eax
+    # openat(AT_FDCWD, "index.html", O_RDONLY, 0)
+    movl  $257, %eax
+    movl  $-100, %edi		# AT_FDCWD: relative to the working directory
+    leaq  .Lfilename(%rip), %rsi
+    xorl  %edx, %edx		# O_RDONLY
+    xorl  %r10d, %r10d
     syscall
-    testq  %rax, %rax
-    jle    .Lerror
-    addq   %rax, %rsi		# Advance by the number actually written
-    subq   %rax, %rdx
-    jne    .Lwrite
+    testq %rax, %rax
+    js    .Lerror
+    movl  %eax, %r12d		# Save the HTML file fd
 
-    xorl   %edi, %edi		# Exit status 0: sucess
-    jmp    .Lexit
+    # Send the HTTP header before the file contents.
+    movl  %r15d, %edi
+    leaq  .Lresponse(%rip), %rsi
+    movl  $(.Lresponse_end - .Lresponse), %edx
+.Lwrite_header:
+    movl  $1, %eax		# write(client_fd, header, bytes_left)
+    syscall
+    testq %rax, %rax
+    jle   .Lerror
+    addq  %rax, %rsi
+    subq  %rax, %rdx
+    jne   .Lwrite_header
 
+.Lsend_file:
+    # sendfile(client_fd, html_fd, NULL, 65536)
+    movl  $40, %eax
+    movl  %r15d, %edi
+    movl  %r12d, %esi
+    xorl  %edx, %edx		# NULL: use and advance the file's offset
+    movl  $65536, %r10d		# Send up to 64 KiB per call
+    syscall
+    testq %rax, %rax
+    js    .Lerror
+    jne	  .Lsend_file 		# Positive: bytes sent; zero: end of file
+
+    xorl  %edi, %edi
+    jmp   .Lexit		# Exiting closes the socket and the file
 .Lerror:
     movl   $1, %edi		# Exit status 1: error
 .Lexit:
@@ -93,13 +117,14 @@ _start:
     .byte  0, 0, 0, 0		# 127.0.0.1
     .zero  8			# Padding to make the address 16 bytes
 
+.Lfilename:
+    .asciz "index.html"
+
 .Lresponse:
     .ascii "HTTP/1.1 200 OK\r\n"
-    .ascii "Content-Type: text/plain\r\n"
-    .ascii "Content-Length: 14\r\n"
+    .ascii "Content-Type: text/html; charset=utf-8\r\n"
     .ascii "Connection: close\r\n"
     .ascii "\r\n"
-    .ascii "Hello, world!\n"
 .Lresponse_end:
 
 .section .bss
