@@ -63,46 +63,154 @@ _start:
     jmp    .Lscan
 
 .Lrespond:
-    movl %edi, %r15d		# Save the client socket fd
+    movl   %edi, %r15d		# Save the client socket fd
+    leaq   .Lbuffer(%rip), %rsi # Start of the HTTP request
+    leaq   5(%rsi), %rax
+    cmpq   %rax, %r13    	# r13 points to the header terminator
+    jbe    .Lnot_found
+    cmpl   $0x20544547, (%rsi)	# "Get " in littlr-endian byte order
+    jne    .Lnot_found
+    cmpb   $47, 4(%rsi) 	# require the initial '/'
+    jne    .Lnot_found
+    addq   $5, %rsi
 
-    # openat(AT_FDCWD, "index.html", O_RDONLY, 0)
-    movl  $257, %eax
-    movl  $-100, %edi		# AT_FDCWD: relative to the working directory
-    leaq  .Lfilename(%rip), %rsi
-    xorl  %edx, %edx		# O_RDONLY
-    xorl  %r10d, %r10d
+    # Decode the filename in place. Decoding never makes it longer
+    movq   %rsi, %rdx		# Read cursor
+    movq   %rsi, %r9		# Write cursor
+.Lpath_byte:
+    cmpq   %r13, %rdx
+    jae    .Lnot_found
+    movzbl (%rdx), %eax
+    incq   %rdx
+    cmpb   $32, %al             # Space ends the request target
+    je     .Lpath_end
+    cmpb   $63, %al		# '?' begins a query string; ignore it
+    je     .Lpath_end
+    jb     .Lpath_low_byte
+    jmp    .Lstore_byte
+
+.Lpath_low_byte:
+    cmpb   $32, %al
+    jb     .Lnot_found
+    cmpb   $37, %al		# '%' begins a two-digits hex escape
+    jne    .Lstore_byte
+    leaq   2(%rdx), %rax
+    cmpq   %r13, %rax
+    ja     .Lnot_found
+
+    movzbl (%rdx), %eax
+    call   .Lhex
+    cmpl   $15, %eax
+    ja     .Lnot_found
+    movl   %eax, %r8d
+    shll   $4, %r8d
+
+    movzbl 1(%rdx), %eax
+    call   .Lhex
+    cmpl   $15, %eax
+    ja     .Lnot_found
+    orl    %r8d, %eax
+    addq   $2, %rdx
+
+.Lstore_byte:
+    testb  %al, %al		# Reject an encoded NULL (%00)
+    jz     .Lnot_found
+    cmpb   $47, %al		# Reject '/' after encoding
+    je     .Lnot_found
+    movb   %al, (%r9)
+    incq   %r9
+    jmp    .Lpath_byte
+
+.Lpath_end:
+    movq   %r9, %rax
+    subq   %rsi, %rax
+    cmpq   $5, %rax
+    jb     .Lnot_found
+    cmpl   $0x6d74682e, -5(%r9)	# Compare the bytes ".htm"
+    jne    .Lnot_found
+    cmpb   $108, -1(%r9)	# Compare the final 'l'
+    jne    .Lnot_found
+    movb   $0, (%r9)		# Terminate the filename for openat
+
+    # openat(AT_FDCWD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0)
+    movl   $257, %eax
+    movl   $-100, %edi
+    movl   $0x20800, %edx	# Don't follow symlinks or block on FIFOs
+    xorl   %r10d, %r10d
     syscall
-    testq %rax, %rax
-    js    .Lerror
-    movl  %eax, %r12d		# Save the HTML file fd
+    testq  %rax, %rax
+    js     .Lnot_found
+    movl   %eax, %r12d		# Save the file fd
 
-    # Send the HTTP header before the file contents.
-    movl  %r15d, %edi
-    leaq  .Lresponse(%rip), %rsi
-    movl  $(.Lresponse_end - .Lresponse), %edx
+    # fstat(file_fd, &stat): serve only and ordinary file.
+    movl   $5, %eax
+    movl   %r12d, %edi
+    leaq   .Lstat(%rip), %rsi
+    syscall
+    testq   %rax, %rax
+    js      .Lnot_found
+    movl    .Lstat+24(%rip), %eax	# st_mode on Linux x86-64
+    andl    $0xf000, %eax
+    cmpl    $0x8000, %eax		# S_IFREG
+    jne     .Lnot_found
+
+    leaq    .Lresponse(%rip), %rsi
+    movl    $(.Lresponse_end - .Lresponse), %edx
+    jmp     .Lwrite_header
+.Lnot_found:
+    movl    $-1, %r12d		# No file body to send
+    leaq    .L404(%rip), %rsi
+    movl    $(.L404_end - .L404), %edx
+
 .Lwrite_header:
-    movl  $1, %eax		# write(client_fd, header, bytes_left)
+    movl    %r15d, %edi
+
+.Lwrite_more:
+    movl    $1, %eax		# write(client_fd, header, bytes_left)
     syscall
-    testq %rax, %rax
-    jle   .Lerror
-    addq  %rax, %rsi
-    subq  %rax, %rdx
-    jne   .Lwrite_header
+    testq   %rax, %rax
+    jle     .Lerror
+    addq    %rax, %rsi
+    subq    %rax, %rdx
+    jne     .Lwrite_more
+
+    testl   %r12d, %r12d
+    js      .Ldone		# The 404 response has no body
 
 .Lsend_file:
-    # sendfile(client_fd, html_fd, NULL, 65536)
-    movl  $40, %eax
-    movl  %r15d, %edi
-    movl  %r12d, %esi
-    xorl  %edx, %edx		# NULL: use and advance the file's offset
-    movl  $65536, %r10d		# Send up to 64 KiB per call
+    movl    $40, %eax
+    movl    %r15d, %edi
+    movl    %r12d, %esi
+    xorl    %edx, %edx
+    movl    $65536, %r10d
     syscall
-    testq %rax, %rax
-    js    .Lerror
-    jne	  .Lsend_file 		# Positive: bytes sent; zero: end of file
+    testq   %rax, %rax
+    js      .Lerror
+    jne     .Lsend_file 	# Keep sending until EOF
 
-    xorl  %edi, %edi
-    jmp   .Lexit		# Exiting closes the socket and the file
+.Ldone:
+    xorl    %edi, %edi
+    jmp     .Lexit
+
+# Convert an ASCII hex digit in eax to 0-15; return 16 if invalid.
+.Lhex:
+    leal    -48(%rax), %ecx
+    cmpl    $9, %ecx
+    jbe     .Lhex_done
+    orl     $32, %eax		# Fold uppercase letters to lowercase
+    leal    -97(%rax), %ecx
+    cmpl    $5, %ecx
+    ja      .Lhex_invalid
+    addl    $10, %ecx
+
+.Lhex_done:
+    movl     %ecx, %eax
+    ret
+.Lhex_invalid:
+    movl     $16, %eax
+    ret
+
+
 .Lerror:
     movl   $1, %edi		# Exit status 1: error
 .Lexit:
@@ -117,8 +225,6 @@ _start:
     .byte  0, 0, 0, 0		# 127.0.0.1
     .zero  8			# Padding to make the address 16 bytes
 
-.Lfilename:
-    .asciz "index.html"
 
 .Lresponse:
     .ascii "HTTP/1.1 200 OK\r\n"
@@ -127,10 +233,19 @@ _start:
     .ascii "\r\n"
 .Lresponse_end:
 
+.L404:
+    .ascii "HTTP/1.1 404 Not Found\r\n"
+    .ascii "Content-Length: 0\r\n"
+    .ascii "Connection: close\r\n"
+    .ascii "\r\n"
+.L404_end:
+
 .section .bss
 .Lbuffer:
     .skip 4096
 
 .Lbuffer_end:
-
+.balign 8
+.Lstat:
+    .skip 144
 .section .note.GNU-stack,"",@progbits
