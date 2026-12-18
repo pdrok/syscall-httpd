@@ -139,24 +139,38 @@ _start:
 
 .Lpath_end:
     movq   %r9, %rax
-    subq   %rsi, %rax
-    cmpq   $5, %rax
+    subq   %rsi, %rax		# Decoded filename length
+    jz     .Ldefault_index	# Empty filename meas /
+    cmpq   $4, %rax
     jb     .Lnot_found
-    cmpl   $0x6d74682e, -5(%r9)	# Compare the bytes ".htm"
-    jne    .Lnot_found
-    cmpb   $108, -1(%r9)	# Compare the final 'l'
-    jne    .Lnot_found
-    movb   $0, (%r9)		# Terminate the filename for openat
+    je     .Lcheck_htm
 
-    # openat(AT_FDCWD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0)
-    movl   $257, %eax
-    movl   $-100, %edi
-    movl   $0x20800, %edx	# Don't follow symlinks or block on FIFOs
-    xorl   %r10d, %r10d
-    syscall
+    cmpl   $0x6d74682e, -5(%r9)  # ".htm" before the last byte?
+    jne    .Lcheck_htm
+    cmpb   $108, -1(%r9)	 # final 'l' completes ".html"
+    je     .Lterminate_name
+
+.Lcheck_htm:
+    cmpl   $0x6d74682e, -4(%r9)	 # Ends in ".htm"?
+    jne    .Lnot_found
+
+.Lterminate_name:
+    movb   $0, (%r9)		# NUL-terminate the filename for openat
+    jmp    .Ltry_open
+.Ldefault_index:
+    leaq   .Lindex_html(%rip), %rsi
+    call   .Lopen_html
+    cmpq   $-2, %rax		  # -ENOENT: index.html is missing
+    jne    .Lopened
+    leaq   .Lindex_htm(%rip), %rsi
+
+.Ltry_open:
+    call   .Lopen_html
+
+.Lopened: 
     testq  %rax, %rax
     js     .Lnot_found
-    movl   %eax, %r12d		# Save the file fd
+    movl   %eax, %r12d   	  # Save the file descriptor
 
     # fstat(file_fd, &stat): serve only an ordinary file.
     movl   $5, %eax
@@ -173,6 +187,14 @@ _start:
     leaq    .Lresponse(%rip), %rsi
     movl    $(.Lresponse_end - .Lresponse), %edx
     jmp     .Lwrite_header
+# Input: %rsi = NUL-terminated filename. Result: %rax = fd or -errno.
+.Lopen_html:
+    movl    $257, %eax			# openat
+    movl    $-100, %edi			# AT_FDCWD: current working directory
+    movl    $0x20800, %edx		# O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+    xorl    %r10d, %r10d
+    syscall
+    ret
 .Lreject_file:
     movl     $3, %eax			# close(file_fd)
     movl     %r12d, %edi
@@ -265,6 +287,11 @@ _start:
     .ascii "Connection: close\r\n"
     .ascii "\r\n"
 .Lresponse_end:
+
+.Lindex_html:
+    .asciz "index.html"
+.Lindex_htm:
+    .asciz "index.htm"
 
 .L404:
     .ascii "HTTP/1.1 404 Not Found\r\n"
