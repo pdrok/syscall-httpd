@@ -2,15 +2,26 @@
 .global _start
 
 _start:
-    # socker(AF_INET, SOCK_STREAM, 0)
+    # rt_sigaction(SIGPIPE, &ignore_sigpipe, NULL, 8)
+    movl $13, %eax
+    movl $13, %edi
+    leaq .Lignore_sigpipe(%rip), %rsi
+    xorl %edx, %edx
+    movl $8, %r10d
+    syscall
+    testq %rax, %rax
+    js   .Lfatal
+
+    # socket(AF_INET, SOCK_STREAM, 0)
     movl $41, %eax
     movl $2, %edi
     movl $1, %esi
     xorl %edx, %edx
     syscall
     testq %rax, %rax
-    js   .Lerror
-    movl %eax, %edi 		# listening socket fd
+    js   .Lfatal
+    movl %eax, %ebx 		# Save listening socket for every accept
+    movl %ebx, %edi
 
     # bind(fd, &address, 16)
     movl $49, %eax
@@ -18,28 +29,34 @@ _start:
     movl $16, %edx
     syscall
     testq %rax, %rax
-    js   .Lerror
+    js   .Lfatal
 
     # listen(fd, 1)
     movl  $50, %eax
     movl  $1, %esi
+    movl  %ebx, %edi
     syscall
     testq %rax, %rax
-    js    .Lerror
+    js    .Lfatal
 
-     # accept(fd, NULL, NULL): wait for one client
-    movl  $43, %eax
+.Laccept:
+    movl  $43, %eax		# accept(listener, NULL, NULL)
+    movl  %ebx, %edi
     xorl  %esi, %esi
     xorl  %edx, %edx
     syscall
+    cmpq  $-4, %rax		# EINTR: retry
+    je    .Laccept
+    cmpq  $-103, %rax		# ECONNABORTED: wait for another client
+    je    .Laccept
     testq %rax, %rax
-    js    .Lerror
-    movl  %eax, %edi		# Connected socket fd, used by read and white
-
-    leaq  .Lbuffer(%rip), %rsi	# Where the next read will store bytes
-    movq  %rsi, %r13		# Where to scan for the end of the headers
+    js    .Lfatal
+    movl  %eax, %r15d		# Save the client socket for cleanup
+    movl  %eax, %edi		# Pass it to read
+    movl  $-1, %r12d		# No HTML file open for this client yet
+    leaq  .Lbuffer(%rip), %rsi  # where read stores the next bytes
+    movq  %rsi, %r13		# where scanning for \r\n\r\n starts
     leaq  .Lbuffer_end(%rip), %r14
-
 .Lread:
     # read(client_fd, next_free_byte, remaining_space)
     movq  %r14, %rdx
@@ -63,12 +80,11 @@ _start:
     jmp    .Lscan
 
 .Lrespond:
-    movl   %edi, %r15d		# Save the client socket fd
     leaq   .Lbuffer(%rip), %rsi # Start of the HTTP request
     leaq   5(%rsi), %rax
     cmpq   %rax, %r13    	# r13 points to the header terminator
     jbe    .Lnot_found
-    cmpl   $0x20544547, (%rsi)	# "Get " in littlr-endian byte order
+    cmpl   $0x20544547, (%rsi)	# "Get " in little-endian byte order
     jne    .Lnot_found
     cmpb   $47, 4(%rsi) 	# require the initial '/'
     jne    .Lnot_found
@@ -142,21 +158,25 @@ _start:
     js     .Lnot_found
     movl   %eax, %r12d		# Save the file fd
 
-    # fstat(file_fd, &stat): serve only and ordinary file.
+    # fstat(file_fd, &stat): serve only an ordinary file.
     movl   $5, %eax
     movl   %r12d, %edi
     leaq   .Lstat(%rip), %rsi
     syscall
     testq   %rax, %rax
-    js      .Lnot_found
+    js      .Lreject_file
     movl    .Lstat+24(%rip), %eax	# st_mode on Linux x86-64
     andl    $0xf000, %eax
     cmpl    $0x8000, %eax		# S_IFREG
-    jne     .Lnot_found
+    jne     .Lreject_file
 
     leaq    .Lresponse(%rip), %rsi
     movl    $(.Lresponse_end - .Lresponse), %edx
     jmp     .Lwrite_header
+.Lreject_file:
+    movl     $3, %eax			# close(file_fd)
+    movl     %r12d, %edi
+    syscall
 .Lnot_found:
     movl    $-1, %r12d		# No file body to send
     leaq    .L404(%rip), %rsi
@@ -189,8 +209,7 @@ _start:
     jne     .Lsend_file 	# Keep sending until EOF
 
 .Ldone:
-    xorl    %edi, %edi
-    jmp     .Lexit
+    jmp     .Lnext_client
 
 # Convert an ASCII hex digit in eax to 0-15; return 16 if invalid.
 .Lhex:
@@ -212,19 +231,33 @@ _start:
 
 
 .Lerror:
-    movl   $1, %edi		# Exit status 1: error
-.Lexit:
-    movl   $60, %eax		# exit(status); Linux closes both sockets
+.Lnext_client:
+    testl   %r12d, %r12d
+    js      .Lclose_client	# Negative means no file is open
+    movl    $3, %eax		# close(file_fd)
+    movl    %r12d, %edi
     syscall
 
+.Lclose_client:
+    movl     $3, %eax		# close(client_fd)
+    movl     %r15d, %edi
+    syscall
+    jmp      .Laccept		# Listener in %ebx is still open
+
+.Lfatal:
+    movl     $60, %eax		# exit(1)
+    movl     $1, %edi
+    syscall
 .section .rodata
 .balign 4
 .Laddress:
     .word  2			# AF_INET, in native byte order
     .byte  0x1f, 0x90		# Port 8080, in network byte order
-    .byte  0, 0, 0, 0		# 127.0.0.1
+    .byte  0, 0, 0, 0		# 0.0.0.0: all IPv4 interfaces
     .zero  8			# Padding to make the address 16 bytes
-
+.balign 8
+.Lignore_sigpipe:
+    .quad  1, 0, 0, 0		# SIG_IGN, flags, restorer, signal mask
 
 .Lresponse:
     .ascii "HTTP/1.1 200 OK\r\n"
