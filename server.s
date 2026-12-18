@@ -11,6 +11,16 @@ _start:
     syscall
     testq %rax, %rax
     js   .Lfatal
+    
+    # Explicitly ignoring SIGCHLD lets Linux reap exited children
+    movl $13, %eax              # rt_sigaction
+    movl $17, %edi              # SIGCHLD
+    leaq .Lignore_sigpipe(%rip), %rsi  # Reuse the SIG_IGN action
+    xorl %edx, %edx
+    movl $8, %r10d
+    syscall
+    testq %rax, %rax
+    js    .Lfatal
 
     # socket(AF_INET, SOCK_STREAM, 0)
     movl $41, %eax
@@ -39,6 +49,10 @@ _start:
     testq %rax, %rax
     js    .Lfatal
 
+    movl $39, %eax              # getpid()
+    syscall
+    movq  %rax, %r14            # Remember the listener's PID
+
 .Laccept:
     movl  $43, %eax		# accept(listener, NULL, NULL)
     movl  %ebx, %edi
@@ -51,9 +65,52 @@ _start:
     je    .Laccept
     testq %rax, %rax
     js    .Lfatal
-    movl  %eax, %r15d		# Save the client socket for cleanup
-    movl  %eax, %edi		# Pass it to read
-    movl  $-1, %r12d		# No HTML file open for this client yet
+    movl  %eax, %r15d           # Accept client socket
+    movl  $57, %eax             # fork()
+    syscall
+    testq %rax, %rax
+    js    .Lfork_failed
+    jz    .Lworker              # fork returns 0 in the child
+
+    # Parent: close its copy of the client socket and keep listening
+    movl $3, %eax
+    movl %r15d, %edi
+    syscall
+    jmp    .Laccept
+
+.Lfork_failed:
+    movl $3, %eax
+    movl %r15d, %edi
+    syscall
+    jmp .Lfatal
+
+.Lworker:
+    # Stop this child if the listener dies, even during a blocking read.
+    movl $110, %eax             # getppid()
+    syscall
+    cmpq  %r14, %rax
+    jne   .Lworker_exit
+
+    movl  $157, %eax            # prctl()
+    movl  $1, %edi              # PR_SET_PDEATHSIG
+    movl  $15, %esi             # SIGTERM
+    xorl  %edx, %edx
+    xorl  %r10d, %r10d
+    xorl  %r8d, %r8d
+    syscall
+    testq %rax, %rax
+    js    .Lworker_exit
+
+    movl  $110, %eax            # Recheck in case the parent died during setup
+    syscall
+    cmpq  %r14, %rax
+    jne   .Lworker_exit
+
+    movl  $3, %eax              # Child closes its copy of the listener
+    movl  %ebx, %edi
+    syscall
+    movl %r15d, %edi            # Client socket for read
+    movl $-1, %r12d             # No file open yet
     leaq  .Lbuffer(%rip), %rsi  # where read stores the next bytes
     movq  %rsi, %r13		# where scanning for \r\n\r\n starts
     leaq  .Lbuffer_end(%rip), %r14
@@ -68,7 +125,7 @@ _start:
     jle    .Lerror		# Read failed or client disconnected
     addq  %rax, %rsi		# Advance past the bytes just read
 
-    # Look fo "\r\n\r\n", the blank line ending the HTTP headers.
+    # Look for "\r\n\r\n", the blank line ending the HTTP headers.
     # Only check positions where all four bytes are available.
     leaq   -3(%rsi), %rax
 .Lscan:
@@ -80,6 +137,7 @@ _start:
     jmp    .Lscan
 
 .Lrespond:
+    xorl   %r9d, %r9d           # No decoded path yet
     leaq   .Lbuffer(%rip), %rsi # Start of the HTTP request
     leaq   5(%rsi), %rax
     cmpq   %rax, %r13    	# r13 points to the header terminator
@@ -141,7 +199,7 @@ _start:
     leaq   .Lresponse(%rip), %rbp  # Default to the HTML header, including for /
     movq   %r9, %rax
     subq   %rsi, %rax		# Decoded filename length
-    jz     .Ldefault_index	# Empty filename meas /
+    jz     .Ldefault_index	# Empty filename means /
     cmpq   $4, %rax
     jb     .Lnot_found
     je     .Lcheck_htm
@@ -214,6 +272,51 @@ _start:
     movl    $(.L404_end - .L404), %edx
 
 .Lwrite_header:
+    pushq    %rsi                        # Save the HTTP header pointer and length
+    pushq    %rdx
+
+    movl     $0x20303032, %eax          # "200"
+    testl    %r12d, %r12d
+    jns      .Llog_status
+    movl     $0x20343034, %eax
+
+.Llog_status:
+    leaq     .Llog_buffer(%rip), %rsi
+    movl     %eax, (%rsi)
+    movb     $47, 4(%rsi)               # '/'
+    leaq     5(%rsi), %rdx              # End of the log entry so far
+
+    leaq     .Lbuffer+5(%rip), %r8      # Start of the decoded filename
+    cmpq     %r8, %r9
+    jbe      .Llog_end
+
+.Llog_copy:
+    movzbl  (%r8), %eax
+    cmpb    $32, %al
+    jb      .Llog_replace
+    cmpb    $126, %al
+    jbe     .Llog_store
+
+.Llog_replace:
+    movb    $63, %al                    # Replace non-printable bytes with '?'
+
+.Llog_store:
+    movb    %al, (%rdx)
+    incq    %rdx
+    incq    %r8
+    cmpq    %r9, %r8
+    jb      .Llog_copy
+
+.Llog_end:
+    movb    $10, (%rdx)                 # NewLine
+    incq    %rdx
+    subq    %rsi, %rdx
+    movl    $1, %eax                    # write(stderr, log line, length)
+    movl    $2, %edi
+    syscall
+
+    popq    %rdx
+    popq    %rsi
     movl    %r15d, %edi                 # Client socket for write
 
 .Lwrite_more:
@@ -263,21 +366,13 @@ _start:
 
 .Lerror:
 .Lnext_client:
-    testl   %r12d, %r12d
-    js      .Lclose_client	# Negative means no file is open
-    movl    $3, %eax		# close(file_fd)
-    movl    %r12d, %edi
+.Lworker_exit:
+    movl    $60, %eax		# exit(0): Linux closes the worker's descriptos
+    xorl    %edi, %edi
     syscall
-
-.Lclose_client:
-    movl     $3, %eax		# close(client_fd)
-    movl     %r15d, %edi
-    syscall
-    jmp      .Laccept		# Listener in %ebx is still open
-
 .Lfatal:
-    movl     $60, %eax		# exit(1)
-    movl     $1, %edi
+    movl    $60, %eax           # exit(1): listener could not start or continue
+    movl    $1, %edi
     syscall
 .section .rodata
 .balign 4
@@ -324,4 +419,6 @@ _start:
 .balign 8
 .Lstat:
     .skip 144
+.Llog_buffer:
+    .skip 4096
 .section .note.GNU-stack,"",@progbits
