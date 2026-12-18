@@ -138,6 +138,7 @@ _start:
     jmp    .Lpath_byte
 
 .Lpath_end:
+    leaq   .Lresponse(%rip), %rbp  # Default to the HTML header, including for /
     movq   %r9, %rax
     subq   %rsi, %rax		# Decoded filename length
     jz     .Ldefault_index	# Empty filename meas /
@@ -151,8 +152,11 @@ _start:
     je     .Lterminate_name
 
 .Lcheck_htm:
-    cmpl   $0x6d74682e, -4(%r9)	 # Ends in ".htm"?
+    cmpl   $0x6d74682e, -4(%r9)	 # ".htm"
+    je     .Lterminate_name
+    cmpl   $0x7373632e, -4(%r9)  # ".css"
     jne    .Lnot_found
+    leaq   .Lresponse_css(%rip), %rbp
 
 .Lterminate_name:
     movb   $0, (%r9)		# NUL-terminate the filename for openat
@@ -184,9 +188,14 @@ _start:
     cmpl    $0x8000, %eax		# S_IFREG
     jne     .Lreject_file
 
-    leaq    .Lresponse(%rip), %rsi
-    movl    $(.Lresponse_end - .Lresponse), %edx
-    jmp     .Lwrite_header
+    movq %rbp, %rsi                             # Selected HTML or CSS header
+    movl $(.Lresponse_end - .Lresponse), %edx   # HTML header length
+    leaq .Lresponse_css(%rip), %rax
+    cmpq %rax, %rsi
+    jne  .Lwrite_header
+    movl $(.Lresponse_css_end - .Lresponse_css), %edx
+    jmp  .Lwrite_header
+
 # Input: %rsi = NUL-terminated filename. Result: %rax = fd or -errno.
 .Lopen_html:
     movl    $257, %eax			# openat
@@ -205,7 +214,7 @@ _start:
     movl    $(.L404_end - .L404), %edx
 
 .Lwrite_header:
-    movl    %r15d, %edi
+    movl    %r15d, %edi                 # Client socket for write
 
 .Lwrite_more:
     movl    $1, %eax		# write(client_fd, header, bytes_left)
@@ -287,6 +296,13 @@ _start:
     .ascii "Connection: close\r\n"
     .ascii "\r\n"
 .Lresponse_end:
+
+.Lresponse_css:
+    .ascii "HTTP/1.1 200 OK\r\n"
+    .ascii "Content-type: text/css; charset=utf-8\r\n"
+    .ascii "Connection: close\r\n"
+    .ascii "\r\n"
+.Lresponse_css_end:
 
 .Lindex_html:
     .asciz "index.html"
