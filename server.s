@@ -148,20 +148,32 @@ _start:
     jmp    .Lscan
 
 .Lrespond:
-    xorl   %r9d, %r9d           # No decoded path yet
-    leaq   .Lbuffer(%rip), %rsi # Start of the HTTP request
-    leaq   5(%rsi), %rax
-    cmpq   %rax, %r13    	# r13 points to the header terminator
-    jbe    .Lnot_found
-    cmpl   $0x20544547, (%rsi)	# "GET " in little-endian byte order
-    jne    .Lnot_found
-    cmpb   $47, 4(%rsi) 	# require the initial '/'
-    jne    .Lnot_found
-    addq   $5, %rsi
+    xorl    %r9d, %r9d             # No decoded path yet
+    movb    $0, .Lhead_only(%rip)
+    leaq    .Lbuffer(%rip), %rsi
+    leaq    5(%rsi), %rax           # First byte after "GET /"
+    cmpq    %rax, %r13
+    jbe     .Lnot_found
+    cmpl    $0x20544547, (%rsi)     # "GET "
+    je      .Lneed_slash
 
-    # Decode the filename in place. Decoding never makes it longer
-    movq   %rsi, %rdx		# Read cursor
-    movq   %rsi, %r9		# Write cursor
+    cmpl    $0x44414548, (%rsi)     # "HEAD"
+    jne     .Lnot_found
+    cmpb    $32, 4(%rsi)
+    jne     .Lnot_found
+    movb    $1, .Lhead_only(%rip)
+    incq    %rsi                    # HEAD is one byte longer than GET
+    incq    %rax
+    cmpq    %rax, %r13
+    jbe     .Lnot_found
+
+.Lneed_slash:
+    cmpb    $47, 4(%rsi)
+    jne     .Lnot_found
+    movq    %rax, %rdx              # Read cursor: after the slash
+    leaq    .Lbuffer+5(%rip), %rsi  # Same decoded path location for both methods
+    movq    %rsi, %r9
+
 .Lpath_byte:
     cmpq   %r13, %rdx
     jae    .Lnot_found
@@ -294,10 +306,38 @@ _start:
     cmpl    $0x8000, %eax		# S_IFREG
     jne     .Lreject_file
 
-    movq    %rbp, %rsi
-    movl    -4(%rbp), %edx              # Header byte count stored before its text
-    jmp  .Lwrite_header
+    movq    .Lstat+48(%rip), %rax       # st_size on Linux x86-64
+    movq    %rax, .Lbody_left(%rip)
 
+    # Copy the header prefix selected by the MIME check.
+    leaq    .Lheader_buffer(%rip), %rdi
+    movq    %rbp, %rsi
+    movl    -4(%rbp), %ecx
+    rep     movsb
+
+    # Divide by 10 repeatedly to write the decimal digits backwards.
+    subq    $32, %rsp
+    leaq    32(%rsp), %rsi
+    movl    $10, %r8d
+.Llength_digit:
+    xorl    %edx, %edx
+    divq    %r8
+    addb    $48, %dl                    # Remainder 0-9 becomes ASCII '0'-'9'
+    decq    %rsi
+    movb    %dl, (%rsi)
+    testq   %rax, %rax
+    jne     .Llength_digit
+
+    leaq    32(%rsp), %rcx
+    subq    %rsi, %rcx
+    rep     movsb
+    addq    $32, %rsp
+
+    movl    $0x0a0d0a0d, (%rdi)         # "\r\n\r\n"
+    leaq    4(%rdi), %rdx
+    leaq    .Lheader_buffer(%rip), %rsi
+    subq    %rsi, %rdx                  # Total header length
+    jmp     .Lwrite_header
 # %rsi = NUL-terminated path relative to public/.
 .Lopen_file:
     movl    $437, %eax                  # Linux x86-64 openat2
@@ -364,7 +404,7 @@ _start:
     movl    %r15d, %edi                 # Client socket for write
 
 .Lwrite_more:
-    movl    $1, %eax		# write(client_fd, header, bytes_left)
+    movl    $1, %eax		        # write(client_fd, header, bytes_left)
     syscall
     testq   %rax, %rax
     jle     .Lerror
@@ -372,20 +412,27 @@ _start:
     subq    %rax, %rdx
     jne     .Lwrite_more
 
+    cmpb    $0, .Lhead_only(%rip)
+    jne     .Ldone                      # HEAD sends no body
     testl   %r12d, %r12d
-    js      .Ldone		# The 404 response has no body
-
+    js      .Ldone                      # The existing 404 has no body
 .Lsend_file:
-    movl    $40, %eax
+    movq    .Lbody_left(%rip), %r10
+    testq   %r10, %r10
+    je      .Ldone                      # Includes empty files
+    cmpq    $65536, %r10
+    jbe     .Lsend_chunk
+    movl    $65536, %r10d
+.Lsend_chunk:
+    movl    $40, %eax                   # sendfile
     movl    %r15d, %edi
     movl    %r12d, %esi
     xorl    %edx, %edx
-    movl    $65536, %r10d
     syscall
     testq   %rax, %rax
-    js      .Lerror
-    jne     .Lsend_file 	# Keep sending until EOF
-
+    jle     .Lerror                     # Error or file shrank before transfer finished
+    subq    %rax, .Lbody_left(%rip)
+    jmp     .Lsend_file
 .Ldone:
     jmp     .Lnext_client
 
@@ -394,7 +441,7 @@ _start:
     leal    -48(%rax), %ecx
     cmpl    $9, %ecx
     jbe     .Lhex_done
-    orl     $32, %eax		# Fold uppercase letters to lowercase
+    orl     $32, %eax		        # Fold uppercase letters to lowercase
     leal    -97(%rax), %ecx
     cmpl    $5, %ecx
     ja      .Lhex_invalid
@@ -442,7 +489,8 @@ _start:
 \name:
     .ascii "HTTP/1.1 200 OK\r\n"
     .ascii "Content-Type: \type\r\n"
-    .ascii "Connection: close\r\n\r\n"
+    .ascii "Connection: close\r\n"
+    .ascii "Content-Length: "
 1:
 .endm
 
@@ -480,4 +528,11 @@ HTTP_OK .Lresponse_binary,  "application/octet-stream"
     .skip 144
 .Llog_buffer:
     .skip 4096
+.balign 8
+.Lbody_left:
+    .skip 8
+.Lhead_only:
+    .skip 1
+.Lheader_buffer:
+    .skip 256
 .section .note.GNU-stack,"",@progbits
