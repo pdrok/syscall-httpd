@@ -22,6 +22,17 @@ _start:
     testq %rax, %rax
     js    .Lfatal
 
+    # Open public/ and keep its directory descriptor.
+    movl $257, %eax             # openat
+    movl $-100, %edi            # AT_FDCWD
+    leaq .Lpublic_dir(%rip), %rsi
+    movl $0x30000, %edx         # O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+    xorl %r10d, %r10d
+    syscall
+    testq %rax, %rax
+    js    .Lfatal
+    movl  %eax, .Lroot_fd(%rip)
+
     # socket(AF_INET, SOCK_STREAM, 0)
     movl $41, %eax
     movl $2, %edi
@@ -142,7 +153,7 @@ _start:
     leaq   5(%rsi), %rax
     cmpq   %rax, %r13    	# r13 points to the header terminator
     jbe    .Lnot_found
-    cmpl   $0x20544547, (%rsi)	# "Get " in little-endian byte order
+    cmpl   $0x20544547, (%rsi)	# "GET " in little-endian byte order
     jne    .Lnot_found
     cmpb   $47, 4(%rsi) 	# require the initial '/'
     jne    .Lnot_found
@@ -156,6 +167,8 @@ _start:
     jae    .Lnot_found
     movzbl (%rdx), %eax
     incq   %rdx
+    cmpb   $47, %al             # A literal '/' separates directories
+    je     .Lstore_path_byte
     cmpb   $32, %al             # Space ends the request target
     je     .Lpath_end
     cmpb   $63, %al		# '?' begins a query string; ignore it
@@ -166,7 +179,7 @@ _start:
 .Lpath_low_byte:
     cmpb   $32, %al
     jb     .Lnot_found
-    cmpb   $37, %al		# '%' begins a two-digits hex escape
+    cmpb   $37, %al		# '%' begins a two-digit hex escape
     jne    .Lstore_byte
     leaq   2(%rdx), %rax
     cmpq   %r13, %rax
@@ -187,47 +200,82 @@ _start:
     addq   $2, %rdx
 
 .Lstore_byte:
-    testb  %al, %al		# Reject an encoded NULL (%00)
+    testb  %al, %al		# Reject an encoded NUL (%00)
     jz     .Lnot_found
-    cmpb   $47, %al		# Reject '/' after encoding
+    cmpb   $47, %al		# Reject an encoded slash (%2F)
     je     .Lnot_found
+.Lstore_path_byte:
     movb   %al, (%r9)
     incq   %r9
     jmp    .Lpath_byte
 
 .Lpath_end:
-    leaq   .Lresponse(%rip), %rbp  # Default to the HTML header, including for /
     movq   %r9, %rax
-    subq   %rsi, %rax		# Decoded filename length
-    jz     .Ldefault_index	# Empty filename means /
+    subq   %rsi, %rax
+    jz     .Ldefault_index
+    leaq   .Lresponse_binary(%rip), %rbp
+
+    cmpq   $3, %rax
+    jb     .Lterminate_name
+    cmpw   $0x6a2e, -3(%r9)     # ".j"
+    jne    .Ltype_four
+    cmpb   $115, -1(%r9)       # 's' completes ".js"
+    jne    .Ltype_four
+    leaq   .Lresponse_js(%rip), %rbp
+    jmp    .Lterminate_name
+
+.Ltype_four:
     cmpq   $4, %rax
-    jb     .Lnot_found
-    je     .Lcheck_htm
+    jb     .Lterminate_name
+    movl   -4(%r9), %edx
 
-    cmpl   $0x6d74682e, -5(%r9)  # ".htm" before the last byte?
-    jne    .Lcheck_htm
-    cmpb   $108, -1(%r9)	 # final 'l' completes ".html"
-    je     .Lterminate_name
+.macro MIME4 suffix, header
+    cmpl $\suffix, %edx
+    jne  1f
+    leaq \header(%rip), %rbp
+    jmp  .Lterminate_name
+1:
+.endm
 
-.Lcheck_htm:
-    cmpl   $0x6d74682e, -4(%r9)	 # ".htm"
-    je     .Lterminate_name
-    cmpl   $0x7373632e, -4(%r9)  # ".css"
-    jne    .Lnot_found
-    leaq   .Lresponse_css(%rip), %rbp
+    MIME4 0x6d74682e, .Lresponse        # .htm
+    MIME4 0x7373632e, .Lresponse_css    # .css
+    MIME4 0x676e702e, .Lresponse_png    # .png
+    MIME4 0x67706a2e, .Lresponse_jpeg   # .jpg
+    MIME4 0x6776732e, .Lresponse_svg    # .svg
+    MIME4 0x6669672e, .Lresponse_gif    # .gif
+    MIME4 0x7478742e, .Lresponse_text   # .txt
+
+    cmpq  $5, %rax
+    jb    .Lterminate_name
+    cmpl  $0x6d74682e, -5(%r9)          # ".html"
+    jne   .Ltype_jpeg
+    cmpb  $108, -1(%r9)                 # 'l' completes ".html"
+    jne   .Lterminate_name
+    leaq  .Lresponse(%rip), %rbp
+    jmp   .Lterminate_name
+
+.Ltype_jpeg:
+    cmpl  $0x65706a2e, -5(%r9)          # ".jpe"
+    jne   .Lterminate_name
+    cmpb  $103, -1(%r9)                 # 'g' completes ".jpeg"
+    jne   .Lterminate_name
+    leaq  .Lresponse_jpeg(%rip), %rbp
 
 .Lterminate_name:
-    movb   $0, (%r9)		# NUL-terminate the filename for openat
-    jmp    .Ltry_open
+    movb  $0, (%r9)
+    jmp   .Ltry_open
+
+
 .Ldefault_index:
+    leaq   .Lresponse(%rip), %rbp       # The default index used the HTML header
     leaq   .Lindex_html(%rip), %rsi
-    call   .Lopen_html
+    call   .Lopen_file
     cmpq   $-2, %rax		  # -ENOENT: index.html is missing
     jne    .Lopened
     leaq   .Lindex_htm(%rip), %rsi
 
 .Ltry_open:
-    call   .Lopen_html
+    call   .Lopen_file
 
 .Lopened: 
     testq  %rax, %rax
@@ -246,20 +294,16 @@ _start:
     cmpl    $0x8000, %eax		# S_IFREG
     jne     .Lreject_file
 
-    movq %rbp, %rsi                             # Selected HTML or CSS header
-    movl $(.Lresponse_end - .Lresponse), %edx   # HTML header length
-    leaq .Lresponse_css(%rip), %rax
-    cmpq %rax, %rsi
-    jne  .Lwrite_header
-    movl $(.Lresponse_css_end - .Lresponse_css), %edx
+    movq    %rbp, %rsi
+    movl    -4(%rbp), %edx              # Header byte count stored before its text
     jmp  .Lwrite_header
 
-# Input: %rsi = NUL-terminated filename. Result: %rax = fd or -errno.
-.Lopen_html:
-    movl    $257, %eax			# openat
-    movl    $-100, %edi			# AT_FDCWD: current working directory
-    movl    $0x20800, %edx		# O_RDONLY | O_NOFOLLOW | O_NONBLOCK
-    xorl    %r10d, %r10d
+# %rsi = NUL-terminated path relative to public/.
+.Lopen_file:
+    movl    $437, %eax                  # Linux x86-64 openat2
+    movl    .Lroot_fd(%rip), %edi
+    leaq    .Lopen_how(%rip), %rdx
+    movl    $24, %r10d                  # sizeof(struct open_how)
     syscall
     ret
 .Lreject_file:
@@ -367,7 +411,7 @@ _start:
 .Lerror:
 .Lnext_client:
 .Lworker_exit:
-    movl    $60, %eax		# exit(0): Linux closes the worker's descriptos
+    movl    $60, %eax		# exit(0): Linux closes the worker's descriptors
     xorl    %edi, %edi
     syscall
 .Lfatal:
@@ -385,20 +429,32 @@ _start:
 .Lignore_sigpipe:
     .quad  1, 0, 0, 0		# SIG_IGN, flags, restorer, signal mask
 
-.Lresponse:
-    .ascii "HTTP/1.1 200 OK\r\n"
-    .ascii "Content-Type: text/html; charset=utf-8\r\n"
-    .ascii "Connection: close\r\n"
-    .ascii "\r\n"
-.Lresponse_end:
+.Lpublic_dir:
+    .asciz "public"
+.balign 8
+.Lopen_how:
+    .quad 0x800                 # flags: O_RDONLY | O_NONBLOCK
+    .quad 0                     # mode: no file creation
+    .quad 0x0d                  # BENEATH | NO_SYMLINKS | NO_XDEV
 
-.Lresponse_css:
+.macro HTTP_OK name, type
+    .long 1f - \name
+\name:
     .ascii "HTTP/1.1 200 OK\r\n"
-    .ascii "Content-type: text/css; charset=utf-8\r\n"
-    .ascii "Connection: close\r\n"
-    .ascii "\r\n"
-.Lresponse_css_end:
+    .ascii "Content-Type: \type\r\n"
+    .ascii "Connection: close\r\n\r\n"
+1:
+.endm
 
+HTTP_OK .Lresponse,         "text/html; charset=utf-8"
+HTTP_OK .Lresponse_css,     "text/css; charset=utf-8"
+HTTP_OK .Lresponse_js,      "text/javascript; charset=utf-8"
+HTTP_OK .Lresponse_png,     "image/png"
+HTTP_OK .Lresponse_jpeg,    "image/jpeg"
+HTTP_OK .Lresponse_svg,     "image/svg+xml"
+HTTP_OK .Lresponse_gif,     "image/gif"
+HTTP_OK .Lresponse_text,    "text/plain; charset=utf-8"
+HTTP_OK .Lresponse_binary,  "application/octet-stream"
 .Lindex_html:
     .asciz "index.html"
 .Lindex_htm:
@@ -412,6 +468,9 @@ _start:
 .L404_end:
 
 .section .bss
+.balign 4
+.Lroot_fd:
+   .skip 4
 .Lbuffer:
     .skip 4096
 
