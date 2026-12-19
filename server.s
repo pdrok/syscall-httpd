@@ -332,8 +332,10 @@ _start:
     subq    %rsi, %rcx
     rep     movsb
     addq    $32, %rsp
-
-    movl    $0x0a0d0a0d, (%rdi)         # "\r\n\r\n"
+    
+    movq    .Lstat+88(%rip), %rax       # st_mtime: Unix seconds on Linux x86-64
+    call    .Lappend_last_modified      # rdi advances past the date
+    movl    $0x0a0d0a0d, (%rdi)         # End the last header line and the hEnd the last header line and the header block
     leaq    4(%rdi), %rdx
     leaq    .Lheader_buffer(%rip), %rsi
     subq    %rsi, %rdx                  # Total header length
@@ -461,6 +463,157 @@ _start:
     movl    $60, %eax		# exit(0): Linux closes the worker's descriptors
     xorl    %edi, %edi
     syscall
+# Input: rax = signed Unix seconds; rdi = end of Content-Length.
+# Output: rdi advances past Last-Modified, or stays unchanged if the
+# timestamp falls outside UTC years 0001-9999
+.Lappend_last_modified:
+    movabsq $-62135596800, %rcx         # Start of year 0001
+    cmpq    %rcx, %rax
+    jl      .Lmtime_return
+    movabsq $253402300800, %rcx         # Start of year 10000, excluded
+    cmpq    %rcx, %rax
+    jge     .Lmtime_return
+
+    # Split the timestamp into an epoch day and seconds since midnight.
+    cqto
+    movl    $86400, %ecx
+    idivq   %rcx
+    testq   %rdx, %rdx
+    jns     .Lmtime_day_ready
+    decq    %rax                        # idiv rounds toward zero; round down instead
+    addl    $86400, %edx
+
+.Lmtime_day_ready:
+    pushq   %rbx
+    pushq   %r10
+    pushq   %r11
+    movl    %edx, %r10d                 # Seconds of day
+    movq    %rax, %r11                  # Days since 1970-01-01
+
+    # Copy a fixed-width template, then fill in the date fields.
+    movq    %rdi, %rbx
+    leaq    .Lmtime_template(%rip), %rsi
+    movl    $(.Lmtime_template_end - .Lmtime_template), %ecx
+    rep     movsb
+
+    # Sunday = 0, 1970-01-01 was Thursday, so add 4.
+    leaq    4(%r11), %rax
+    cqto
+    movl    $7, %ecx
+    idivq   %rcx
+    testl   %edx, %edx
+    jns     .Lmtime_weekday_ready
+    addl    $7, %edx
+
+.Lmtime_weekday_ready:
+    leaq    .Lmtime_weekdays(%rip), %rax
+    movl    (%rax, %rdx,4), %eax
+    movl    %eax, 17(%rbx)              # Three-letter weekday and comma
+
+    movl    %r10d, %eax
+    xorl    %edx, %edx
+    movl    $3600, %ecx
+    divl    %ecx
+    movl    %edx, %r10d
+    leaq    34(%rbx), %r8               # Hours
+    call    .Lmtime_two_digits
+
+
+    movl    %r10d, %eax
+    xorl    %edx, %edx
+    movl    $60, %ecx
+    divl    %ecx
+    movl    %edx, %r10d
+    leaq    37(%rbx), %r8               # Minutes
+    call    .Lmtime_two_digits
+
+    movl    %r10d, %eax
+    leaq    40(%rbx), %r8               # Seconds
+    call    .Lmtime_two_digits
+
+    # Skip whole 400-year cycles before counting individuals years.
+    leaq    719162(%r11), %rax          # Days since 0001-01-01
+    xorl    %edx, %edx
+    movl    $146097, %ecx               # Days in a Gregorian 400-year cycle
+    divl    %ecx
+    imull   $400, %eax, %r10d
+    incl    %r10d                       # Candidate year
+    movl    %edx, %r11d                 # Days remaining in this cycle
+
+.Lmtime_year:
+    xorl    %esi, %esi                  # Leap-year flag
+    testl   $3, %r10d                   # Divisible by 4?
+    jnz     .Lmtime_year_days
+    movl    %r10d, %eax
+    xorl    %edx, %edx
+    movl    $100, %ecx
+    divl    %ecx
+    testl   %edx, %edx
+    jnz     .Lmtime_leap                # Not a century year
+    testl   $3, %eax
+    jnz     .Lmtime_year_days
+.Lmtime_leap:
+    movl    $1, %esi
+.Lmtime_year_days:
+    leal    365(%rsi), %eax
+    cmpl    %eax, %r11d
+    jb      .Lmtime_have_year
+    subl    %eax, %r11d
+    incl    %r10d
+    jmp     .Lmtime_year
+
+.Lmtime_have_year:
+    leaq    .Lmtime_month_days(%rip), %rcx
+    xorl    %edx, %edx
+.Lmtime_month:
+    movzbl  (%rcx,%rdx), %eax
+    cmpl    $1, %edx                    # February is month index 1
+    jne     .Lmtime_month_days_ready
+    addl    %esi, %eax
+.Lmtime_month_days_ready:
+    cmpl    %eax, %r11d
+    jb      .Lmtime_have_month
+    subl    %eax, %r11d
+    incl    %edx
+    jmp     .Lmtime_month
+
+.Lmtime_have_month:
+    leaq    .Lmtime_month_names(%rip), %rax
+    movl    (%rax,%rdx,4), %eax
+    movl    %eax, 25(%rbx)              # Month name and trailing space
+
+    leal    1(%r11), %eax               # Convert zero-based day to day of month
+    leaq    22(%rbx), %r8
+    call    .Lmtime_two_digits
+
+    movl    %r10d, %eax
+    xorl    %edx, %edx
+    movl    $100, %ecx
+    divl    %ecx
+    
+    movl    %edx, %r10d                 # Save the last two year digits
+    leaq    29(%rbx), %r8
+    call    .Lmtime_two_digits
+
+    movl    %r10d, %eax
+    leaq    31(%rbx), %r8               # Last two year digits
+    call    .Lmtime_two_digits
+    popq    %r11
+    popq    %r10
+    popq    %rbx
+.Lmtime_return:
+    ret
+
+# Write eax (0-99) as exactly two ASCII digits at r8.
+.Lmtime_two_digits:
+    xorl    %edx, %edx
+    movl    $10, %ecx
+    divl    %ecx
+    addb    $48, %al
+    addb    $48, %dl
+    movb    %al, (%r8)
+    movb    %dl, 1(%r8)
+    ret
 .Lfatal:
     movl    $60, %eax           # exit(1): listener could not start or continue
     movl    $1, %edi
@@ -514,7 +667,18 @@ HTTP_OK .Lresponse_binary,  "application/octet-stream"
     .ascii "Connection: close\r\n"
     .ascii "\r\n"
 .L404_end:
+.Lmtime_template:
+    .ascii "\r\nLast-Modified: Sun, 00 Jan 0000 00:00:00 GMT"
+.Lmtime_template_end:
 
+.Lmtime_weekdays:
+    .ascii "Sun,Mon,Tue,Wed,Thu,Fri,Sat,"
+
+.Lmtime_month_names:
+    .ascii "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec "
+
+.Lmtime_month_days:
+    .byte 31,28,31,30,31,30,31,31,30,31,30,31
 .section .bss
 .balign 4
 .Lroot_fd:
