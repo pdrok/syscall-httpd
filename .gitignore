@@ -1,0 +1,12 @@
+# Build outputs
+*.o
+/server
+
+# Local request log
+/access.log
+
+# Editor and OS files
+*.swp
+*.swo
+.DS_Store
+
