@@ -172,8 +172,9 @@ _start:
 .Lneed_slash:
     cmpb    $47, 4(%rsi)
     jne     .Lnot_found
-    movq    %rax, %rdx              # Read cursor: after the slash
-    leaq    .Lbuffer+5(%rip), %rsi  # Same decoded path location for both methods
+    leaq    -1(%rax), %rbx          # Raw target begins at its first slash
+    movq    %rax, %rdx              # Read cursor starts after that slash
+    leaq    .Lpath_buffer(%rip), %rsi   # Decode into a separate buffer
     movq    %rsi, %r9
 
 .Lpath_byte:
@@ -224,6 +225,7 @@ _start:
     jmp    .Lpath_byte
 
 .Lpath_end:
+    leaq    -1(%rdx), %r14      # Raw path end at the space or '?'
     movq   %r9, %rax
     subq   %rsi, %rax
     jz     .Ldefault_index
@@ -281,32 +283,40 @@ _start:
 
 
 .Ldefault_index:
-    leaq   .Lresponse(%rip), %rbp       # The default index used the HTML header
-    leaq   .Lindex_html(%rip), %rsi
-    call   .Lopen_file
-    cmpq   $-2, %rax		  # -ENOENT: index.html is missing
-    jne    .Lopened
-    leaq   .Lindex_htm(%rip), %rsi
+    movl    .Lroot_fd(%rip), %r14d      # "/" uses the open document root
+    jmp     .Ldirectory_index
 
 .Ltry_open:
-    call   .Lopen_file
-
-.Lopened: 
-    testq  %rax, %rax
-    js     .Lnot_found
-    movl   %eax, %r12d   	  # Save the file descriptor
-
-    # fstat(file_fd, &stat): serve only an ordinary file.
-    movl   $5, %eax
-    movl   %r12d, %edi
-    leaq   .Lstat(%rip), %rsi
-    syscall
+    movl    .Lroot_fd(%rip), %edi
+    call    .Lopen_file
     testq   %rax, %rax
-    js      .Lreject_file
-    movl    .Lstat+24(%rip), %eax	# st_mode on Linux x86-64
-    andl    $0xf000, %eax
-    cmpl    $0x8000, %eax		# S_IFREG
+    js      .Lnot_found
+    movl    %eax, %r12d
+
+    call    .Lfile_type
+    cmpl    $0x8000, %eax               # S_IFREG: Regular file
+    je      .Lregular_file
+    cmpl    $0x4000, %eax
     jne     .Lreject_file
+
+    cmpb    $47, -1(%r9)                # Does the decoded path end in '/'?
+    jne     .Lredirect_directory
+    movl    %r12d, %r14d                # Keep the directory fd for index lookup
+
+.Ldirectory_index:
+    leaq    .Lindex_html(%rip), %rsi
+    call    .Lopen_index
+    testl   %eax, %eax
+    jns     .Lindex_found
+
+    leaq    .Lindex_htm(%rip), %rsi
+    call    .Lopen_index
+    testl   %eax, %eax
+    js      .Lnot_found
+
+.Lindex_found:
+    leaq    .Lresponse(%rip), %rbp      # Use the HTML response header
+.Lregular_file:
     movq    .Lims_time(%rip), %rax
     movabsq  $0x8000000000000000, %rcx
     cmpq    %rcx, %rax
@@ -348,14 +358,85 @@ _start:
     leaq    .Lheader_buffer(%rip), %rsi
     subq    %rsi, %rdx                  # Total header length
     jmp     .Lwrite_header
-# %rsi = NUL-terminated path relative to public/.
+# %edi = directory fd, %rsi = NUL-terminated relative filename
 .Lopen_file:
     movl    $437, %eax                  # Linux x86-64 openat2
-    movl    .Lroot_fd(%rip), %edi
     leaq    .Lopen_how(%rip), %rdx
-    movl    $24, %r10d                  # sizeof(struct open_how)
+    movl    $24, %r10d
     syscall
     ret
+# %r12d = open fd. Return file type in %eax, or a negative error.
+.Lfile_type:
+    movl    $5, %eax                    # fstat
+    movl    %r12d, %edi
+    leaq    .Lstat(%rip), %rsi
+    syscall
+    testq   %rax, %rax
+    js      .Lfile_type_done
+    movl    .Lstat+24(%rip), %eax       # st_mode
+    andl    $0xf000, %eax
+.Lfile_type_done:
+    ret
+
+# %r14d = directory fd, %rsi = index filename.
+# On success, %r12d is the index fd and .Lstat describes that file.
+.Lopen_index:
+    movl    %r14d, %edi
+    call    .Lopen_file
+    testq   %rax, %rax
+    js      .Lopen_index_done
+    movl    %eax, %r12d
+
+    call    .Lfile_type
+    cmpl    $0x8000, %eax
+    je      .Lopen_index_done
+
+    movl    $3, %eax                    # Close a candidate that isn;t a regular file
+    movl    %r12d, %edi
+    syscall
+    movl    $-1, %eax
+
+.Lopen_index_done:
+    ret
+
+.Lredirect_directory:
+    # %rbx = raw target start; %r14 = end of raw path (space or '?').
+    leaq    .Lheader_buffer(%rip), %rdi
+    leaq    .L301_prefix(%rip), %rsi
+    movl    $(.L301_prefix_end - .L301_prefix), %ecx
+    rep     movsb
+    movq    %rbx, %rsi
+
+.Lredirect_byte:
+    cmpq    %r13, %rsi                  # Stop at the end the request headers
+    jae     .Lreject_file
+    cmpq    %r14, %rsi
+    jne     .Lredirect_read
+    movb    $47, (%rdi)                 # Insert '/' before the query or final space
+    incq    %rdi
+
+.Lredirect_read:
+    movzbl  (%rsi), %eax
+    cmpb    $32, %al
+    je      .Lredirect_done
+    jb      .Lreject_file               # Don't copy control bytes into Location
+    cmpb    $126, %al
+    ja      .Lreject_file
+    cmpb    $92, %al                    # Reject a literal backslash
+    je      .Lreject_file
+    cmpb    $35, %al                    # Reject a literal fragment marker
+    je      .Lreject_file
+    movb    %al, (%rdi)
+    incq    %rsi
+    incq    %rdi
+    jmp     .Lredirect_byte
+
+.Lredirect_done:
+    movl    $0x0a0d0a0d, (%rdi)         # End the headers
+    leaq    4(%rdi), %rdx
+    leaq    .Lheader_buffer(%rip), %rsi
+    subq    %rsi, %rdx
+    jmp     .Lwrite_header              # .Lbody_left is still zero: no body
 .Lnot_modified:
     # The 200 path has not run, so .Lbody_left is still zero.
     leaq    .Lheader_buffer(%rip), %rdi
@@ -391,7 +472,7 @@ _start:
     movb     $47, 4(%rsi)               # '/'
     leaq     5(%rsi), %rdx              # End of the log entry so far
 
-    leaq     .Lbuffer+5(%rip), %r8      # Start of the decoded filename
+    leaq     .Lpath_buffer(%rip), %r8   # Start of the decoded path
     cmpq     %r8, %r9
     jbe      .Llog_end
 
@@ -926,7 +1007,10 @@ HTTP_OK .Lresponse_binary,  "application/octet-stream"
 
 .Linm_name:
     .ascii  "if-none-match"
-
+.L301_prefix:
+    .ascii  "HTTP/1.1 301 Moved Permanently\r\n"
+    .ascii  "Content-Length: 0\r\nConnection: close\r\nLocation: "
+.L301_prefix_end:
 .L304_prefix:
     .ascii  "HTTP/1.1 304 Not Modified\r\nConnection: close"
 .L304_prefix_end:
@@ -962,6 +1046,8 @@ HTTP_OK .Lresponse_binary,  "application/octet-stream"
     .skip 8
 .Lhead_only:
     .skip 1
+.Lpath_buffer:
+    .skip 4096
 .Lheader_buffer:
-    .skip 256
+    .skip 4224                      # Room for Location plus a full request target
 .section .note.GNU-stack,"",@progbits
