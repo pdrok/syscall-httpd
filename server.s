@@ -148,6 +148,8 @@ _start:
     jmp    .Lscan
 
 .Lrespond:
+    call    .Lread_ims
+    movq    %rax, .Lims_time(%rip)
     xorl    %r9d, %r9d             # No decoded path yet
     movb    $0, .Lhead_only(%rip)
     leaq    .Lbuffer(%rip), %rsi
@@ -305,7 +307,13 @@ _start:
     andl    $0xf000, %eax
     cmpl    $0x8000, %eax		# S_IFREG
     jne     .Lreject_file
-
+    movq    .Lims_time(%rip), %rax
+    movabsq  $0x8000000000000000, %rcx
+    cmpq    %rcx, %rax
+    je      .Lnormal_response           # Missing or invalid date: send the normal response
+    cmpq    %rax, .Lstat+88(%rip)      # st_mtime <= request date?
+    jle     .Lnot_modified
+.Lnormal_response:
     movq    .Lstat+48(%rip), %rax       # st_size on Linux x86-64
     movq    %rax, .Lbody_left(%rip)
 
@@ -348,6 +356,21 @@ _start:
     movl    $24, %r10d                  # sizeof(struct open_how)
     syscall
     ret
+.Lnot_modified:
+    # The 200 path has not run, so .Lbody_left is still zero.
+    leaq    .Lheader_buffer(%rip), %rdi
+    leaq    .L304_prefix(%rip), %rsi
+    movl    $(.L304_prefix_end - .L304_prefix), %ecx
+    rep     movsb
+
+    movq    .Lstat+88(%rip), %rax
+    call    .Lappend_last_modified
+    movl    $0x0a0d0a0d, (%rdi)         # End the headers: no Content-Length or body
+
+    leaq    4(%rdi), %rdx
+    leaq    .Lheader_buffer(%rip), %rsi
+    subq    %rsi, %rdx
+    jmp     .Lwrite_header
 .Lreject_file:
     movl     $3, %eax			# close(file_fd)
     movl     %r12d, %edi
@@ -358,14 +381,10 @@ _start:
     movl    $(.L404_end - .L404), %edx
 
 .Lwrite_header:
-    pushq    %rsi                        # Save the HTTP header pointer and length
-    pushq    %rdx
+    pushq    %rsi                       # Save the HTTP header pointer and length
+    pushq    %rdx                       # Read "200", "304", or "404" from the response
 
-    movl     $0x20303032, %eax          # "200"
-    testl    %r12d, %r12d
-    jns      .Llog_status
-    movl     $0x20343034, %eax
-
+    movl 9(%rsi), %eax                  
 .Llog_status:
     leaq     .Llog_buffer(%rip), %rsi
     movl     %eax, (%rsi)
@@ -614,6 +633,241 @@ _start:
     movb    %al, (%r8)
     movb    %dl, 1(%r8)
     ret
+# Return Unix seconds in %rax, or INT64_MIN if the condition is unusable.
+# %r13 points at the CR of the last header sline (or of the request line).
+.Lread_ims:
+    leaq    .Lbuffer(%rip), %rsi
+    movq    %rsi, %rcx
+    xorl    %r10d, %r10d            # No If-Modified-since value yet
+    jmp     .Lims_scan_line         # Skip the request line
+
+.Lims_next_line:
+    cmpq    %r13, %rcx
+    je      .Lims_finish
+    leaq    2(%rcx), %rsi
+    movq    %rsi, %rcx
+    cmpb    $32, (%rsi)
+    je      .Lims_invalid           # Do not use conditions with folded headers
+    cmpb    $9, (%rsi)
+    je      .Lims_invalid
+
+.Lims_scan_line:
+    cmpw    $0x0a0d, (%rcx)         # CRLF; guaranted at %r13
+    je      .Lims_line_end
+    incq    %rcx
+    jmp     .Lims_scan_line
+
+.Lims_line_end:
+    leaq    .Lbuffer(%rip), %rax
+    cmpq    %rax, %rsi
+    je      .Lims_next_line
+
+    leaq    .Lims_name(%rip), %rdi
+    movl    $17, %edx               # Length of If-Modified-Since
+    call    .Lims_match_name
+    test    %rax, %rax
+    jne     .Lims_field
+
+    leaq    .Linm_name(%rip), %rdi
+    movl    $13, %edx               # Length of If-None-Match
+    call    .Lims_match_name
+    testq   %rax, %rax
+    jne     .Lims_invalid           # If-None-Match takes precedence
+    jmp     .Lims_next_line
+.Lims_field:
+    testq   %r10, %r10
+    jne     .Lims_invalid           # Ignore duplicate If-Modified-Since fields
+    movq    %rax, %r10
+    movq    %rcx, %r11              # End of the field value
+    jmp     .Lims_next_line
+
+.Lims_finish:
+    testq   %r10, %r10
+    je      .Lims_invalid
+    movq    %r10, %rsi
+
+.Lims_trim_left:
+    cmpq    %r11, %rsi
+    je      .Lims_invalid
+    cmpb    $32, (%rsi)
+    je      .Lims_skip_left
+    cmpb    $9, (%rsi)
+    jne     .Lims_trim_right
+
+.Lims_skip_left:
+    incq    %rsi
+    jmp     .Lims_trim_left
+
+.Lims_trim_right:
+    cmpb    $32, -1(%r11)
+    je      .Lims_skip_right
+    cmpb    $9, -1(%r11)
+    jne     .Lims_check_length
+
+.Lims_skip_right:
+    decq    %r11
+    jmp     .Lims_trim_right
+.Lims_check_length:
+    subq    %rsi, %r11
+    cmpq    $29, %r11
+    jne     .Lims_invalid
+    jmp     .Lparse_ims_date
+
+# %rsi = line start, %rcx = RC, %rdi = lowercase name, %rdx = name length.
+# Return a pointer past the colon or match, otherwise zero.
+.Lims_match_name:
+    leaq    (%rsi,%rdx), %r8
+    cmpq    %rcx, %r8
+    jae     .Lims_name_miss
+    cmpb    $58, (%r8)
+    jne     .Lims_name_miss
+    xorl    %eax, %eax
+
+.Lims_name_byte:
+    movzbl  (%rsi,%rax), %r9d
+    orb     $32, %r9b               # Match the header name regardless of case
+    cmpb    (%rdi,%rax), %r9b
+    jne     .Lims_name_miss
+    incq    %rax
+    cmpq    %rdx, %rax
+    jb      .Lims_name_byte
+    leaq    1(%r8), %rax
+    ret
+
+.Lims_name_miss:
+    xorl    %eax, %eax
+    ret
+# Parse two ASCII digits at the given offset into %eax
+.macro IMS_2 offset
+    movzbl  \offset(%rsi), %eax
+    sub     $48, %eax
+    cmpl    $9, %eax
+    ja      .Lims_invalid
+    
+    movzbl  \offset+1(%rsi), %ecx
+    subl    $48, %ecx
+    cmpl    $9, %ecx
+    ja      .Lims_invalid
+    
+    imull   $10, %eax, %eax
+    addl    %ecx, %eax
+.endm
+
+# Parse IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 bytes).
+.Lparse_ims_date:
+    cmpb    $32, 4(%rsi)
+    jne     .Lims_invalid
+    cmpb    $32, 7(%rsi)
+    jne     .Lims_invalid
+    cmpb    $32, 11(%rsi)
+    jne     .Lims_invalid
+    cmpb    $32, 16(%rsi)
+    jne     .Lims_invalid
+    cmpb    $58, 19(%rsi)
+    jne     .Lims_invalid
+    cmpb    $58, 22(%rsi)
+    jne     .Lims_invalid
+    cmpl    $0x544d4720, 25(%rsi)       # " GMT"
+    jne     .Lims_invalid
+
+    IMS_2   5
+    leal    -1(%rax), %r8d              # Zero-based day of month
+    IMS_2   12
+    imull   $100, %eax, %r10d
+    IMS_2   14
+    addl    %eax, %r10d                 # Year 1-9999
+    jz      .Lims_invalid
+    IMS_2   17
+    cmpl    $23, %eax
+    ja      .Lims_invalid
+    imull   $3600, %eax, %r11d
+    IMS_2   20
+    cmpl    $59, %eax
+    ja      .Lims_invalid
+    imull   $60, %eax, %eax
+    addl    %eax, %r11d
+    IMS_2   23
+    cmpl    $60, %eax
+    ja      .Lims_invalid
+    addl    %eax, %r11d                 # Seconds since midnight
+
+    leaq    .Lmtime_month_names(%rip), %rcx
+    movl    8(%rsi), %eax               # Three-letter month and trailing space
+    xorl    %r9d, %r9d
+
+.Lims_find_month:
+    cmpl    (%rcx,%r9,4), %eax
+    je      .Lims_month_found
+    incl    %r9d
+    cmpl    $12, %r9d
+    jb      .Lims_find_month
+    jmp     .Lims_invalid
+.Lims_month_found:
+    # Days in previus years: 365*y + y/4 - y/100 + y+400.
+    leal    -1(%r10), %eax
+    imull   $365, %eax, %edi
+    movl    %eax, %ecx
+    shrl    $2, %ecx
+    addl    %ecx, %edi
+    xorl    %edx, %edx
+    movl    $100, %ecx
+    divl    %ecx
+    subl    %eax, %edi
+    shrl    $2, %eax
+    addl    %eax, %edi
+
+    # Reuse the year register fo rthe leap-day flag.
+    movl    %r10d, %eax
+    xorl    %r10d, %r10d
+    testl   $3, %eax                # Is the year divisible by 4?
+    jne     .Lims_count_months      # If not, February has 28 days
+    xorl    %edx, %edx
+    divl    %ecx
+    testl   %edx, %edx
+    jne     .Lims_leap
+    testl   $3, %eax
+    jne     .Lims_count_months
+
+.Lims_leap:
+    movl   $1, %r10d
+
+.Lims_count_months:
+    leaq    .Lmtime_month_days(%rip), %rcx
+    xorl    %edx, %edx
+
+.Lims_count_month:
+    movzbl  (%rcx,%rdx), %eax
+    cmpl    $1, %edx
+    jne     .Lims_month_length
+    add     %r10d, %eax
+.Lims_month_length:
+    cmpl    %r9d, %edx
+    je      .Lims_check_day
+    addl    %eax, %edi
+    incl    %edx
+    jmp     .Lims_count_month
+
+.Lims_check_day:
+    cmpl    %eax, %r8d
+    jae     .Lims_invalid           # Days since 0001-01-01 (a Monday)
+    addl    %r8d, %edi
+    leal    1(%rdi), %eax
+    xorl    %edx, %edx
+    movl    $7, %ecx
+    divl    %ecx
+    leaq    .Lmtime_weekdays(%rip), %rcx
+    movl    (%rcx, %rdx, 4), %eax
+    cmpl    %eax, (%rsi)            # validate the weekday and comma
+    jne     .Lims_invalid
+
+    leaq    -719162(%rdi), %rax     # Days since the Unix epoch
+    imulq   $86400, %rax, %rax
+    addq    %r11, %rax
+    ret
+
+.Lims_invalid:
+    movabsq $0x8000000000000000, %rax
+    ret
 .Lfatal:
     movl    $60, %eax           # exit(1): listener could not start or continue
     movl    $1, %edi
@@ -667,6 +921,15 @@ HTTP_OK .Lresponse_binary,  "application/octet-stream"
     .ascii "Connection: close\r\n"
     .ascii "\r\n"
 .L404_end:
+.Lims_name:
+    .ascii "if-modified-since"
+
+.Linm_name:
+    .ascii  "if-none-match"
+
+.L304_prefix:
+    .ascii  "HTTP/1.1 304 Not Modified\r\nConnection: close"
+.L304_prefix_end:
 .Lmtime_template:
     .ascii "\r\nLast-Modified: Sun, 00 Jan 0000 00:00:00 GMT"
 .Lmtime_template_end:
@@ -693,6 +956,8 @@ HTTP_OK .Lresponse_binary,  "application/octet-stream"
 .Llog_buffer:
     .skip 4096
 .balign 8
+.Lims_time:
+    .skip 8
 .Lbody_left:
     .skip 8
 .Lhead_only:
